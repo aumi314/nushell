@@ -1,5 +1,7 @@
+use crate::formats::{SerializationMode, relax_value, serialization_error};
 use csv::WriterBuilder;
 use nu_cmd_base::formats::to::delimited::merge_descriptors;
+use nu_protocol::engine::EngineState;
 use nu_protocol::{
     ByteStream, ByteStreamType, Config, PipelineData, ShellError, Signals, Span, Spanned, Value,
     shell_error::generic::GenericError, shell_error::io::IoError,
@@ -23,7 +25,25 @@ fn to_string_tagged_value<'a>(
     v: &'a Value,
     config: &Config,
     format_name: &'static str,
+    mode: SerializationMode,
+    engine_state: &EngineState,
+    head: Span,
 ) -> Result<Cow<'a, str>, ShellError> {
+    if mode.is_strict() {
+        return match v {
+            Value::String { val, .. } => Ok(Cow::Borrowed(val)),
+            Value::Error { error, .. } => Err(*error.clone()),
+            _ => Err(serialization_error(format_name, v, head, mode)),
+        };
+    }
+    if mode.is_relaxed() {
+        if let Value::Error { error, .. } = v {
+            return Err(*error.clone());
+        }
+        let relaxed = relax_value(engine_state, v.clone())?;
+        return Ok(Cow::Owned(relaxed.to_expanded_string(", ", config)));
+    }
+
     match &v {
         Value::String { val, .. } => Ok(Cow::Borrowed(val)),
         Value::Bool { .. }
@@ -95,6 +115,7 @@ pub struct ToDelimitedDataArgs {
     pub input: PipelineData,
     pub head: Span,
     pub content_type: Option<String>,
+    pub mode: SerializationMode,
 }
 
 /// Parses a flag's `Value` as a single character, producing an error that names the flag
@@ -192,11 +213,21 @@ fn write_csv_row(
     format_name: &'static str,
     head: Span,
     escape: Option<u8>,
+    mode: SerializationMode,
+    engine_state: &EngineState,
 ) -> Result<(), ShellError> {
+    if mode.is_strict() && (columns.is_empty() || record.columns().ne(columns.iter())) {
+        return Err(ShellError::UnsupportedInput {
+            msg: format!("{format_name} requires matching columns in every row for --strict"),
+            input: "row would lose or gain columns".into(),
+            msg_span: head,
+            input_span: head,
+        });
+    }
     let fields = columns
         .iter()
         .map(|column| match record.get(column) {
-            Some(v) => to_string_tagged_value(v, config, format_name),
+            Some(v) => to_string_tagged_value(v, config, format_name, mode, engine_state, head),
             None => Ok(Cow::Borrowed("")),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -237,8 +268,10 @@ pub fn to_delimited_data(
         mut input,
         head,
         content_type,
+        mode,
     }: ToDelimitedDataArgs,
     config: Arc<Config>,
+    engine_state: &EngineState,
 ) -> Result<PipelineData, ShellError> {
     let span = input.span().unwrap_or(head);
     let metadata = Some(
@@ -311,6 +344,7 @@ pub fn to_delimited_data(
             None => extract_columns(value)?,
         };
         let mut iter = input.into_iter();
+        let engine_state = engine_state.clone();
         let mut header_written = noheaders; // If noheaders is true, consider it already written
         // A row that fails after other rows of its chunk were written, reported on the next call.
         let mut pending_error = None;
@@ -347,6 +381,8 @@ pub fn to_delimited_data(
                                 format_name,
                                 head,
                                 escape,
+                                mode,
+                                &engine_state,
                             )
                         }),
                     };
@@ -376,6 +412,7 @@ pub fn to_delimited_data(
     let columns = columns.unwrap_or_default();
 
     let mut iter = input.into_iter();
+    let engine_state = engine_state.clone();
     let mut detected_columns: Option<Vec<String>> = None;
     let mut first_row_processed = false;
     let mut header_written = noheaders;
@@ -418,7 +455,17 @@ pub fn to_delimited_data(
                         }
 
                         let record = row.into_record()?;
-                        write_csv_row(&mut wtr, &record, cols, &config, format_name, head, escape)?;
+                        write_csv_row(
+                            &mut wtr,
+                            &record,
+                            cols,
+                            &config,
+                            format_name,
+                            head,
+                            escape,
+                            mode,
+                            &engine_state,
+                        )?;
 
                         first_row_processed = true;
                         Ok(true)
@@ -454,7 +501,17 @@ pub fn to_delimited_data(
                             }
                         }
 
-                        write_csv_row(&mut wtr, &record, cols, &config, format_name, head, escape)?;
+                        write_csv_row(
+                            &mut wtr,
+                            &record,
+                            cols,
+                            &config,
+                            format_name,
+                            head,
+                            escape,
+                            mode,
+                            &engine_state,
+                        )?;
 
                         Ok(true)
                     }
@@ -475,6 +532,7 @@ mod tests {
 
     fn to_csv(rows: Vec<Value>) -> nu_protocol::ByteStream {
         let span = Span::test_data();
+        let engine_state = EngineState::new();
         let args = ToDelimitedDataArgs {
             noheaders: false,
             separator: Spanned { item: ',', span },
@@ -485,8 +543,9 @@ mod tests {
             input: PipelineData::value(Value::test_list(rows), None),
             head: span,
             content_type: None,
+            mode: SerializationMode::Default,
         };
-        match to_delimited_data(args, Arc::new(Config::default())) {
+        match to_delimited_data(args, Arc::new(Config::default()), &engine_state) {
             Ok(PipelineData::ByteStream(stream, ..)) => stream,
             _ => panic!("to csv makes a byte stream"),
         }

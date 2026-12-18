@@ -1,3 +1,6 @@
+use crate::formats::{
+    relax_value, resolve_serialization_mode, serialization_mode_signature, strict_check,
+};
 use nu_engine::command_prelude::*;
 
 #[derive(Clone)]
@@ -9,7 +12,7 @@ impl Command for ToNuon {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("to nuon")
+        serialization_mode_signature(Signature::build("to nuon"))
             .input_output_types(vec![(Type::Any, Type::String)])
             .switch(
                 "raw",
@@ -30,7 +33,7 @@ impl Command for ToNuon {
             )
             .switch(
                 "serialize",
-                "Serialize nushell types that cannot be deserialized.",
+                "Serialize nushell types that cannot be deserialized (alias for --relaxed).",
                 Some('s'),
             )
             .switch(
@@ -68,6 +71,7 @@ impl Command for ToNuon {
         mut input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
         let serialize_types = call.has_flag(engine_state, stack, "serialize")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, serialize_types)?;
         let raw_strings = call.has_flag(engine_state, stack, "raw-strings")?;
         let list_of_records = call.has_flag(engine_state, stack, "list-of-records")?;
         let no_commas = call.has_flag(engine_state, stack, "no-commas")?;
@@ -105,12 +109,17 @@ impl Command for ToNuon {
             .unwrap_or_default()
             .with_content_type(Some("application/x-nuon".into()));
 
-        let value = input.into_value(span)?;
+        let mut value = input.into_value(span)?;
+        if mode.is_strict() {
+            strict_check("NUON", &value, span, nuon_native)?;
+        }
+        if mode.is_relaxed() {
+            value = relax_value(engine_state, value)?;
+        }
 
         let config = nuon::ToNuonConfig::default()
             .style(style)
             .span(Some(span))
-            .serialize_types(serialize_types)
             .raw_strings(raw_strings)
             .list_of_records(list_of_records)
             .use_commas(!no_commas);
@@ -189,6 +198,27 @@ impl Command for ToNuon {
             },
         ]
     }
+}
+
+fn nuon_native(value: &Value) -> bool {
+    if let Value::Date { val, .. } = value {
+        return (0..=9999).contains(&val.parts().year) && val.offset().seconds() % 60 == 0;
+    }
+    matches!(
+        value,
+        Value::Bool { .. }
+            | Value::Int { .. }
+            | Value::Float { .. }
+            | Value::String { .. }
+            | Value::Filesize { .. }
+            | Value::Duration { .. }
+            | Value::Range { .. }
+            | Value::Record { .. }
+            | Value::List { .. }
+            | Value::Nothing { .. }
+            | Value::Binary { .. }
+            | Value::CellPath { .. }
+    )
 }
 
 #[cfg(test)]

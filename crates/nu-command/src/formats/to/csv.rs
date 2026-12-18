@@ -1,4 +1,5 @@
 use crate::formats::to::delimited::to_delimited_data;
+use crate::formats::{resolve_serialization_mode, serialization_mode_signature};
 use nu_engine::command_prelude::*;
 
 use super::delimited::{ToDelimitedDataArgs, parse_single_char_flag};
@@ -12,7 +13,7 @@ impl Command for ToCsv {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("to csv")
+        serialization_mode_signature(Signature::build("to csv"))
             .input_output_types(vec![
                 (Type::record(), Type::String),
                 (Type::table(), Type::String),
@@ -111,6 +112,7 @@ impl Command for ToCsv {
             .map(|v: Value| parse_single_char_flag(v, "escape"))
             .transpose()?;
         let columns: Option<Vec<String>> = call.get_flag(engine_state, stack, "columns")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, false)?;
         let config = stack.get_config(engine_state);
 
         let sep = match separator {
@@ -149,8 +151,10 @@ impl Command for ToCsv {
                 input,
                 head,
                 content_type: Some(mime::TEXT_CSV.to_string()),
+                mode,
             },
             config,
+            engine_state,
         )
     }
 }

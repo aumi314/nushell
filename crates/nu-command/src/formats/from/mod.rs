@@ -34,6 +34,7 @@ pub use ssv::FromSsv;
 pub use tsv::FromTsv;
 pub use xlsx::FromXlsx;
 pub use xml::FromXml;
+pub(super) use xml::xml_round_trips;
 pub use yaml::{FROM_YAML, FROM_YML, FromYamlLike};
 
 pub(crate) use json::try_str_to_value as try_json_str_to_value;

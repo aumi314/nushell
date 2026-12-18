@@ -570,7 +570,7 @@ impl From<SerializeError> for ShellError {
                     span,
                 )
                 .with_code("shell::yaml::serialize::non_roundtrippable::closure")
-                .with_help("Try `--serialize` or `--non-roundtrip`")
+                .with_help("Try `--relaxed`, `--serialize` or `--non-roundtrip`")
             }
             SerError::Message { msg } if msg == SerializeError::CLOSURE_BLOCK_NOT_FOUND => {
                 GenericError::new(
@@ -588,7 +588,7 @@ impl From<SerializeError> for ShellError {
                     span,
                 )
                 .with_code("shell::yaml::serialize::non_roundtrippable::error")
-                .with_help("Try `--serialize` or `--non-roundtrip`")
+                .with_help("Try `--relaxed`, `--serialize` or `--non-roundtrip`")
             }
             SerError::Message { msg } => GenericError::new("Serialization failed", msg, span)
                 .with_code("shell::yaml::serialize"),

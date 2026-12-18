@@ -225,33 +225,6 @@ fn kdl_diagnostic_message(diagnostic: &kdl::KdlDiagnostic) -> String {
     }
 }
 
-pub(crate) fn resolve_non_roundtrip(
-    serialize: bool,
-    non_roundtrip: Option<Spanned<String>>,
-    engine_state: &EngineState,
-) -> Result<NonRoundtrip, ShellError> {
-    match (serialize, non_roundtrip.as_ref().map(|nr| nr.item.as_str())) {
-        (false, None | Some("error")) => Ok(NonRoundtrip::Error),
-        (true, None | Some("lossy")) => Ok(NonRoundtrip::Lossy {
-            engine_state: Box::new(engine_state.clone()),
-        }),
-        (false, Some("null")) => Ok(NonRoundtrip::Null),
-        (false, Some("lossy")) => Ok(NonRoundtrip::Lossy {
-            engine_state: Box::new(engine_state.clone()),
-        }),
-        (false, Some(_)) => Err(ShellError::IncompatibleParametersSingle {
-            msg: "expected `error`, `null` or `lossy`".into(),
-            span: non_roundtrip.expect("non_roundtrip is some").span,
-        }),
-        (true, Some(_)) => Err(ShellError::IncompatibleParameters {
-            left_message: "this is a shorthand to".into(),
-            left_span: Span::unknown(),
-            right_message: "this with `lossy`".into(),
-            right_span: non_roundtrip.expect("non_roundtrip is some").span,
-        }),
-    }
-}
-
 /// Identifier helper that clears inherited formatting.
 pub(crate) fn identifier_for(key: &str) -> kdl::KdlIdentifier {
     let mut identifier = kdl::KdlIdentifier::from(key.to_owned());

@@ -1,6 +1,10 @@
 use crate::formats::kdl::{
-    KdlFormat, KdlMetadata, KdlSpec, document_to_string, node_rows_to_kdl_document,
-    resolve_non_roundtrip, value_to_jik_document,
+    KdlFormat, KdlMetadata, KdlSpec, NonRoundtrip, document_to_string, node_rows_to_kdl_document,
+    value_to_jik_document,
+};
+use crate::formats::{
+    SerializationMode, flag_conflict, relax_custom_values, resolve_serialization_mode,
+    serialization_mode_signature, strict_check,
 };
 use nu_engine::command_prelude::*;
 
@@ -13,7 +17,7 @@ impl Command for ToKdl {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("to kdl")
+        serialization_mode_signature(Signature::build("to kdl"))
             .input_output_types(vec![(Type::Any, Type::String)])
             .param(
                 Flag::new("spec")
@@ -31,12 +35,15 @@ impl Command for ToKdl {
             )
             .switch(
                 "serialize",
-                "Serialize nushell types that cannot be deserialized (shorthand for --non-roundtrip lossy).",
+                "Serialize nushell types that cannot be deserialized (alias for --relaxed and --non-roundtrip lossy).",
                 Some('s'),
             )
             .param(
                 Flag::new("non-roundtrip")
-                    .arg(SyntaxShape::String)
+                    .arg(SyntaxShape::OneOf(vec![
+                        SyntaxShape::String,
+                        SyntaxShape::Nothing,
+                    ]))
                     .desc("How to handle values that are non-roundtrippable ('error' (default), 'null', or 'lossy').")
                     .completion(Completion::new_list(&["error", "null", "lossy"])),
             )
@@ -85,25 +92,50 @@ impl Command for ToKdl {
         };
 
         let non_roundtrip_flag =
-            call.get_flag::<Spanned<String>>(engine_state, stack, "non-roundtrip")?;
+            call.get_flag::<Spanned<Option<String>>>(engine_state, stack, "non-roundtrip")?;
         let serialize = call.has_flag(engine_state, stack, "serialize")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, serialize)?;
+        let relaxed_flag = call.has_flag(engine_state, stack, "relaxed")?;
+        let non_roundtrip = match (mode, non_roundtrip_flag.as_ref()) {
+            (SerializationMode::Strict, Some(_)) => {
+                return Err(flag_conflict(call, stack, "strict", "non-roundtrip"));
+            }
+            (SerializationMode::Strict, None) => NonRoundtrip::Error,
+            (SerializationMode::Relaxed, None) => NonRoundtrip::Lossy {
+                engine_state: Box::new(engine_state.clone()),
+            },
+            (SerializationMode::Relaxed, Some(nr)) if nr.item.as_deref() == Some("lossy") => {
+                NonRoundtrip::Lossy {
+                    engine_state: Box::new(engine_state.clone()),
+                }
+            }
+            (SerializationMode::Relaxed, Some(_)) => {
+                let left = if relaxed_flag { "relaxed" } else { "serialize" };
+                return Err(flag_conflict(call, stack, left, "non-roundtrip"));
+            }
+            (SerializationMode::Default, None) => NonRoundtrip::Error,
+            (SerializationMode::Default, Some(nr)) => match nr.item.as_deref() {
+                Some("error") => NonRoundtrip::Error,
+                Some("null") | None => NonRoundtrip::Null,
+                Some("lossy") => NonRoundtrip::Lossy {
+                    engine_state: Box::new(engine_state.clone()),
+                },
+                Some(_) => {
+                    return Err(ShellError::IncompatibleParametersSingle {
+                        msg: "expected `error`, `null` or `lossy`".into(),
+                        span: nr.span,
+                    });
+                }
+            },
+        };
 
-        // Match YAML mutual exclusion for --serialize vs --non-roundtrip when both set with non-lossy.
-        if serialize
-            && let Some(nr) = non_roundtrip_flag.as_ref()
-            && nr.item != "lossy"
-        {
-            return Err(ShellError::IncompatibleParameters {
-                left_message: "this is a shorthand to".into(),
-                left_span: call.get_flag_span(stack, "serialize").unwrap_or(call.head),
-                right_message: "this with `lossy`".into(),
-                right_span: nr.span,
-            });
+        let mut value = input.into_value(call_span)?;
+        if matches!(&non_roundtrip, NonRoundtrip::Lossy { .. }) {
+            value = relax_custom_values(engine_state, value)?;
         }
-
-        let non_roundtrip = resolve_non_roundtrip(serialize, non_roundtrip_flag, engine_state)?;
-
-        let value = input.into_value(call_span)?;
+        if mode.is_strict() {
+            strict_check("KDL", &value, call_span, kdl_strict_value)?;
+        }
 
         let document = match format {
             KdlFormat::Jik => value_to_jik_document(&value, &non_roundtrip, call_span)?,
@@ -225,6 +257,28 @@ impl Command for ToKdl {
                 ])),
             },
         ]
+    }
+}
+
+fn kdl_strict_value(value: &Value) -> bool {
+    match value {
+        Value::Bool { .. }
+        | Value::Int { .. }
+        | Value::Float { .. }
+        | Value::String { .. }
+        | Value::Glob { .. }
+        | Value::Filesize { .. }
+        | Value::Duration { .. }
+        | Value::Range { .. }
+        | Value::Binary { .. }
+        | Value::CellPath { .. }
+        | Value::Record { .. }
+        | Value::List { .. }
+        | Value::Nothing { .. } => true,
+        Value::Date { val, .. } => {
+            val.time_zone_name().is_none() && val.offset().seconds() % 60 == 0
+        }
+        Value::Closure { .. } | Value::Error { .. } | Value::Custom { .. } => false,
     }
 }
 

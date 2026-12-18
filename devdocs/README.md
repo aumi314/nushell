@@ -9,4 +9,5 @@ A complementary (currently stale) resource has been the [Nushell contributor boo
 - [Developer FAQ](FAQ.md)
 - [How to/SOPs](HOWTOS.md)
 - [Platform support policy](PLATFORM_SUPPORT.md)
+- [Serialization modes](serialization.md)
 - [Our Rust style](rust_style.md)

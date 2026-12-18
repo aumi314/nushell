@@ -337,6 +337,17 @@ fn from_document_to_value(d: &roxmltree::Document, info: &ParsingInfo) -> Value 
     element_to_value(&d.root_element(), info)
 }
 
+pub(in crate::formats) fn xml_round_trips(s: &str, original: &Value) -> bool {
+    let info = ParsingInfo {
+        span: original.span(),
+        keep_comments: false,
+        keep_processing_instructions: false,
+        allow_dtd: false,
+        namespaces: false,
+    };
+    from_xml_string_to_value(s, &info).is_ok_and(|parsed| &parsed == original)
+}
+
 fn from_xml_string_to_value(s: &str, info: &ParsingInfo) -> Result<Value, roxmltree::Error> {
     let options = ParsingOptions {
         allow_dtd: info.allow_dtd,

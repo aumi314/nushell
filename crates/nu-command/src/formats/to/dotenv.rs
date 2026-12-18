@@ -1,4 +1,8 @@
 use crate::formats::is_dotenv_key;
+use crate::formats::{
+    relax_value, resolve_serialization_mode, serialization_error, serialization_mode_signature,
+    strict_check,
+};
 use nu_engine::command_prelude::*;
 use nu_engine::env::env_to_string;
 use nu_protocol::shell_error::generic::GenericError;
@@ -12,7 +16,7 @@ impl Command for ToDotenv {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("to dotenv")
+        serialization_mode_signature(Signature::build("to dotenv"))
             .input_output_types(vec![(Type::record(), Type::String)])
             .category(Category::Formats)
     }
@@ -43,11 +47,27 @@ single-quoted, or double-quoted with escapes when it holds a `'` or a line break
     ) -> Result<PipelineData, ShellError> {
         let head = call.head;
         let metadata = input.take_metadata();
-        let value = input.into_value(head)?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, false)?;
+        let mut value = input.into_value(head)?;
+        if mode.is_strict() {
+            if let Value::Error { error, .. } = &value {
+                return Err((**error).clone());
+            }
+            let Value::Record { val, .. } = &value else {
+                return Err(serialization_error("dotenv", &value, head, mode));
+            };
+            for value in val.values() {
+                strict_check("dotenv", value, head, dotenv_strict_value)?;
+            }
+        }
+        if mode.is_relaxed() {
+            value = relax_value(engine_state, value)?;
+        }
         // `$env`'s values carry no place in the source, so their errors point at the command.
         let known = |span: Span| if span == Span::unknown() { head } else { span };
         let span = known(value.span());
         let record = value.into_record()?;
+        let config = stack.get_config(engine_state);
 
         let mut text = String::new();
         for (key, value) in &record {
@@ -68,22 +88,30 @@ single-quoted, or double-quoted with escapes when it holds a `'` or a line break
             let value = if let Value::Nothing { .. } = value {
                 String::new()
             } else {
-                env_to_string(key, value, engine_state, stack).map_err(|err| match err {
-                    ShellError::EnvVarNotAString { .. } => ShellError::Generic(
-                        GenericError::new(
-                            format!("Can't write `{key}` as .env text"),
-                            format!(
-                                "{} has no text form",
-                                value.get_type().get_non_specified_string()
+                match env_to_string(key, value, engine_state, stack) {
+                    Ok(text) => text,
+                    Err(ShellError::EnvVarNotAString { .. }) if mode.is_relaxed() => {
+                        value.to_expanded_string(", ", &config)
+                    }
+                    Err(err) => {
+                        return Err(match err {
+                            ShellError::EnvVarNotAString { .. } => ShellError::Generic(
+                                GenericError::new(
+                                    format!("Can't write `{key}` as .env text"),
+                                    format!(
+                                        "{} has no text form",
+                                        value.get_type().get_non_specified_string()
+                                    ),
+                                    known(value.span()),
+                                )
+                                .with_help(
+                                    "select the variables to write, or convert this one to a string",
+                                ),
                             ),
-                            known(value.span()),
-                        )
-                        .with_help(
-                            "select the variables to write, or convert this one to a string",
-                        ),
-                    ),
-                    err => err,
-                })?
+                            err => err,
+                        });
+                    }
+                }
             };
             text.push_str(key);
             text.push('=');
@@ -119,6 +147,10 @@ single-quoted, or double-quoted with escapes when it holds a `'` or a line break
             },
         ]
     }
+}
+
+fn dotenv_strict_value(value: &Value) -> bool {
+    matches!(value, Value::String { .. })
 }
 
 /// Appends `value` as .env text that `from dotenv` reads back as `value`: bare when every

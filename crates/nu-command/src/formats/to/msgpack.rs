@@ -3,6 +3,10 @@
 
 use std::io;
 
+use crate::formats::{
+    SerializationMode, relax_value, resolve_serialization_mode, serialization_mode_signature,
+    strict_check,
+};
 use byteorder::{BigEndian, WriteBytesExt};
 use nu_engine::command_prelude::*;
 use nu_protocol::{
@@ -22,11 +26,11 @@ impl Command for ToMsgpack {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build(self.name())
+        serialization_mode_signature(Signature::build(self.name()))
             .input_output_type(Type::Any, Type::Binary)
             .switch(
                 "serialize",
-                "Serialize nushell types that cannot be deserialized.",
+                "Serialize nushell types that cannot be deserialized (alias for --relaxed).",
                 Some('s'),
             )
             .category(Category::Formats)
@@ -87,22 +91,36 @@ MessagePack: https://msgpack.org/
             .with_content_type(Some("application/x-msgpack".into()));
 
         let value_span = input.span().unwrap_or(call.head);
-        let value = input.into_value(value_span)?;
+        let mut value = input.into_value(value_span)?;
         let mut out = vec![];
 
         let serialize_types = call.has_flag(engine_state, stack, "serialize")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, serialize_types)?;
+        if mode.is_strict() {
+            strict_check("MessagePack", &value, call.head, msgpack_strict)?;
+        }
+        if mode.is_relaxed() {
+            value = relax_value(engine_state, value)?;
+        }
 
-        write_value(
-            &mut out,
-            &value,
-            0,
-            engine_state,
-            call.head,
-            serialize_types,
-        )?;
+        write_value(&mut out, &value, 0, engine_state, call.head, mode)?;
 
         Ok(Value::binary(out, call.head).into_pipeline_data_with_metadata(Some(metadata)))
     }
+}
+
+pub(super) fn msgpack_strict(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Bool { .. }
+            | Value::Int { .. }
+            | Value::Float { .. }
+            | Value::String { .. }
+            | Value::Binary { .. }
+            | Value::Nothing { .. }
+            | Value::List { .. }
+            | Value::Record { .. }
+    )
 }
 
 #[derive(Debug)]
@@ -162,7 +180,7 @@ pub(crate) fn write_value(
     depth: usize,
     engine_state: &EngineState,
     call_span: Span,
-    serialize_types: bool,
+    mode: SerializationMode,
 ) -> Result<(), WriteError> {
     use mp::ValueWriteError::InvalidMarkerWrite;
     let span = value.span();
@@ -211,7 +229,7 @@ pub(crate) fn write_value(
                 depth,
                 engine_state,
                 call_span,
-                serialize_types,
+                mode,
             )?;
         }
         Value::String { val, .. } => {
@@ -224,20 +242,13 @@ pub(crate) fn write_value(
             mp::write_map_len(out, convert(val.len(), span)?).err_span(span)?;
             for (k, v) in val.iter() {
                 mp::write_str(out, k).err_span(span)?;
-                write_value(out, v, depth + 1, engine_state, call_span, serialize_types)?;
+                write_value(out, v, depth + 1, engine_state, call_span, mode)?;
             }
         }
         Value::List { vals, .. } => {
             mp::write_array_len(out, convert(vals.len(), span)?).err_span(span)?;
             for val in vals {
-                write_value(
-                    out,
-                    val,
-                    depth + 1,
-                    engine_state,
-                    call_span,
-                    serialize_types,
-                )?;
+                write_value(out, val, depth + 1, engine_state, call_span, mode)?;
             }
         }
         Value::Nothing { .. } => {
@@ -246,14 +257,14 @@ pub(crate) fn write_value(
                 .err_span(span)?;
         }
         Value::Closure { val, .. } => {
-            if serialize_types {
+            if mode.is_relaxed() {
                 let closure_string = val
                     .coerce_into_string(engine_state, span)
                     .map_err(|err| WriteError::Shell(Box::new(err)))?;
                 mp::write_str(out, &closure_string).err_span(span)?;
             } else {
                 return Err(WriteError::Shell(Box::new(ShellError::UnsupportedInput {
-                    msg: "closures are currently not deserializable (use --serialize to serialize as a string)".into(),
+                    msg: "closures are currently not deserializable (use --relaxed or --serialize to serialize as a string)".into(),
                     input: "value originates from here".into(),
                     msg_span: call_span,
                     input_span: span,
@@ -287,7 +298,7 @@ pub(crate) fn write_value(
                 depth,
                 engine_state,
                 call_span,
-                serialize_types,
+                mode,
             )?;
         }
     }

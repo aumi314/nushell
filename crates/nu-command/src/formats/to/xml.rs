@@ -1,4 +1,7 @@
 use crate::formats::nu_xml_format::{COLUMN_ATTRS_NAME, COLUMN_CONTENT_NAME, COLUMN_TAG_NAME};
+use crate::formats::{
+    SerializationMode, relax_value, resolve_serialization_mode, serialization_mode_signature,
+};
 use indexmap::IndexMap;
 use nu_engine::command_prelude::*;
 
@@ -18,7 +21,7 @@ impl Command for ToXml {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("to xml")
+        serialization_mode_signature(Signature::build("to xml"))
             .input_output_types(vec![(Type::record(), Type::String)])
             .named(
                 "indent",
@@ -106,10 +109,11 @@ Additionally any field which is: empty record, empty list or null, can be omitte
         }
         let partial_escape = call.has_flag(engine_state, stack, "partial-escape")?;
         let self_closed = call.has_flag(engine_state, stack, "self-closed")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, false)?;
 
-        let job = Job::new(indent, partial_escape, self_closed);
+        let job = Job::new(indent, partial_escape, self_closed, mode);
         let input = input.try_expand_range()?;
-        job.run(input, head)
+        job.run(engine_state, input, head)
     }
 }
 
@@ -117,10 +121,16 @@ struct Job {
     writer: quick_xml::Writer<Cursor<Vec<u8>>>,
     partial_escape: bool,
     self_closed: bool,
+    mode: SerializationMode,
 }
 
 impl Job {
-    fn new(indent: Option<Spanned<i64>>, partial_escape: bool, self_closed: bool) -> Self {
+    fn new(
+        indent: Option<Spanned<i64>>,
+        partial_escape: bool,
+        self_closed: bool,
+        mode: SerializationMode,
+    ) -> Self {
         let writer = indent.as_ref().map_or_else(
             || quick_xml::Writer::new(Cursor::new(Vec::new())),
             |p| quick_xml::Writer::new_with_indent(Cursor::new(Vec::new()), b' ', p.item as usize),
@@ -130,16 +140,26 @@ impl Job {
             writer,
             partial_escape,
             self_closed,
+            mode,
         }
     }
 
-    fn run(mut self, mut input: PipelineData, head: Span) -> Result<PipelineData, ShellError> {
+    fn run(
+        mut self,
+        engine_state: &EngineState,
+        mut input: PipelineData,
+        head: Span,
+    ) -> Result<PipelineData, ShellError> {
         let metadata = input
             .take_metadata()
             .unwrap_or_default()
             .with_content_type(Some("application/xml".into()));
-        let value = input.into_value(head)?;
+        let mut value = input.into_value(head)?;
+        if self.mode.is_relaxed() {
+            value = relax_value(engine_state, value)?;
+        }
 
+        let original = self.mode.is_strict().then(|| value.clone());
         self.write_xml_entry(value, true).and_then(|_| {
             let b = self.writer.into_inner().into_inner();
             let s = if let Ok(s) = String::from_utf8(b) {
@@ -147,6 +167,13 @@ impl Job {
             } else {
                 return Err(ShellError::NonUtf8 { span: head });
             };
+            if let Some(original) = original
+                && !crate::formats::from::xml_round_trips(&s, &original)
+            {
+                return Err(crate::formats::serialization_error(
+                    "XML", &original, head, self.mode,
+                ));
+            }
             Ok(Value::string(s, head).into_pipeline_data_with_metadata(Some(metadata)))
         })
     }
@@ -263,6 +290,8 @@ impl Job {
                     help: Some("Tag missing or is not a string".into()),
                 }),
             }
+        } else if !top_level && self.mode.is_relaxed() {
+            self.write_xml_text(&xml_text_value(&entry), span)
         } else {
             Err(ShellError::CantConvert {
                 to_type: "XML".into(),
@@ -316,6 +345,7 @@ impl Job {
             let content: String = match content {
                 Value::String { val, .. } => val,
                 Value::Nothing { .. } => "".into(),
+                value if self.mode.is_relaxed() => xml_text_value(&value),
                 _ => {
                     return Err(ShellError::CantConvert {
                         to_type: "XML".into(),
@@ -347,6 +377,7 @@ impl Job {
             let content = match content {
                 Value::List { vals, .. } => vals.into_owned(),
                 Value::Nothing { .. } => Vec::new(),
+                value if self.mode.is_relaxed() => vec![value],
                 _ => {
                     return Err(ShellError::CantConvert {
                         to_type: "XML".into(),
@@ -372,6 +403,18 @@ impl Job {
                 // Text in comments must NOT be escaped
                 // https://www.w3.org/TR/xml/#sec-comments
                 let comment_content = BytesText::from_escaped(val.as_str());
+                self.writer
+                    .write_event(Event::Comment(comment_content))
+                    .map_err(|_| ShellError::CantConvert {
+                        to_type: "XML".to_string(),
+                        from_type: Type::record().to_string(),
+                        span: entry_span,
+                        help: Some("Failure writing comment to xml".into()),
+                    })
+            }
+            (Value::Nothing { .. }, value) if self.mode.is_relaxed() => {
+                let content_text = xml_text_value(&value);
+                let comment_content = BytesText::from_escaped(content_text.as_str());
                 self.writer
                     .write_event(Event::Comment(comment_content))
                     .map_err(|_| ShellError::CantConvert {
@@ -445,7 +488,7 @@ impl Job {
         }
 
         let self_closed = self.self_closed && children.is_empty();
-        let attributes = Self::parse_attributes(attrs)?;
+        let attributes = self.parse_attributes(attrs)?;
         let mut open_tag = BytesStart::new(tag.clone());
         self.add_attributes(&mut open_tag, &attributes);
         let open_tag_event = if self_closed {
@@ -481,11 +524,13 @@ impl Job {
         Ok(())
     }
 
-    fn parse_attributes(attrs: Record) -> Result<IndexMap<String, String>, ShellError> {
+    fn parse_attributes(&self, attrs: Record) -> Result<IndexMap<String, String>, ShellError> {
         let mut h = IndexMap::new();
         for (k, v) in attrs {
             if let Value::String { val, .. } = v {
                 h.insert(k, val);
+            } else if self.mode.is_relaxed() {
+                h.insert(k, xml_text_value(&v));
             } else {
                 return Err(ShellError::CantConvert {
                     to_type: "XML".to_string(),
@@ -513,6 +558,35 @@ impl Job {
                 span,
                 help: Some("Failure writing string to xml".into()),
             })
+    }
+}
+
+fn xml_text_value(value: &Value) -> String {
+    match value {
+        Value::Bool { val, .. } => val.to_string(),
+        Value::Int { val, .. } => val.to_string(),
+        Value::Float { val, .. } => val.to_string(),
+        Value::String { val, .. } | Value::Glob { val, .. } => val.clone(),
+        Value::Date { val, .. } => val.to_rfc3339(),
+        Value::Filesize { val, .. } => val.get().to_string(),
+        Value::Duration { val, .. } => val.to_string(),
+        Value::Range { val, .. } => val.to_string(),
+        Value::CellPath { val, .. } => val.to_string(),
+        Value::Binary { val, .. } => String::from_utf8_lossy(val).into_owned(),
+        Value::Nothing { .. } => String::new(),
+        Value::List { vals, .. } => vals
+            .iter()
+            .map(xml_text_value)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Record { val, .. } => val
+            .iter()
+            .map(|(key, value)| format!("{key}: {}", xml_text_value(value)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Closure { val, .. } => format!("closure_{}", val.block_id.get()),
+        Value::Error { error, .. } => error.to_string(),
+        Value::Custom { val, .. } => format!("<{}>", val.type_name()),
     }
 }
 

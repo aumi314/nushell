@@ -1,3 +1,4 @@
+use crate::formats::{SerializationMode, resolve_serialization_mode, serialization_mode_signature};
 use std::sync::Arc;
 
 use crate::formats::to::delimited::to_delimited_data;
@@ -15,7 +16,7 @@ impl Command for ToTsv {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("to tsv")
+        serialization_mode_signature(Signature::build("to tsv"))
             .input_output_types(vec![
                 (Type::record(), Type::String),
                 (Type::table(), Type::String),
@@ -102,8 +103,19 @@ impl Command for ToTsv {
             .map(|v: Value| parse_single_char_flag(v, "escape"))
             .transpose()?;
         let columns: Option<Vec<String>> = call.get_flag(engine_state, stack, "columns")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, false)?;
         let config = stack.get_config(engine_state);
-        to_tsv(input, noheaders, quote, escape, columns, head, config)
+        to_tsv(
+            input,
+            noheaders,
+            quote,
+            escape,
+            columns,
+            head,
+            mode,
+            engine_state,
+            config,
+        )
     }
 }
 
@@ -114,6 +126,8 @@ fn to_tsv(
     escape: Option<Spanned<char>>,
     columns: Option<Vec<String>>,
     head: Span,
+    mode: SerializationMode,
+    engine_state: &EngineState,
     config: Arc<Config>,
 ) -> Result<PipelineData, ShellError> {
     let sep = Spanned {
@@ -131,8 +145,10 @@ fn to_tsv(
             input,
             head,
             content_type: Some(mime::TEXT_TAB_SEPARATED_VALUES.to_string()),
+            mode,
         },
         config,
+        engine_state,
     )
 }
 

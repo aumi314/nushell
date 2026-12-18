@@ -1,3 +1,7 @@
+use crate::formats::{
+    SerializationMode, flag_conflict, relax_custom_values, resolve_serialization_mode,
+    serialization_mode_signature, strict_check,
+};
 use nu_engine::command_prelude::*;
 use nu_heavy_utils::yaml::{NonRoundtrip, SerializeOptions};
 
@@ -12,11 +16,11 @@ impl Command for ToYamlLike {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build(self.name())
+        serialization_mode_signature(Signature::build(self.name()))
             .input_output_types(vec![(Type::Any, Type::String)])
             .switch(
                 "serialize",
-                "Serialize nushell types that cannot be deserialized.",
+                "Serialize nushell types that cannot be deserialized (alias for --relaxed).",
                 Some('s'),
             )
             .param(
@@ -100,44 +104,56 @@ impl Command for ToYamlLike {
             .take_metadata()
             .unwrap_or_default()
             .with_content_type(Some(String::from("application/yaml")));
-        let value = input.into_value(call.head)?;
+        let mut value = input.into_value(call.head)?;
         let spec = call.get_flag(engine_state, stack, "spec")?;
         let add_directives = call.has_flag(engine_state, stack, "add-directives")?;
         let multiple = call.has_flag(engine_state, stack, "multiple")?;
         let indent = call.get_flag(engine_state, stack, "indent")?;
         let list_indent_style = call.get_flag(engine_state, stack, "list-indent")?;
         let quote_style = call.get_flag(engine_state, stack, "quote")?;
-        let non_roundtrip =
+        let serialize_types = call.has_flag(engine_state, stack, "serialize")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, serialize_types)?;
+        let relaxed_flag = call.has_flag(engine_state, stack, "relaxed")?;
+        let non_roundtrip_flag =
             call.get_flag::<Spanned<Option<String>>>(engine_state, stack, "non-roundtrip")?;
-        let non_roundtrip = match (
-            call.has_flag(engine_state, stack, "serialize")?,
-            non_roundtrip
-                .as_ref()
-                .map(|nr| nr.item.as_ref().map(|nr| nr.as_ref())),
-        ) {
-            // matching the spanned is way less comprehendible here, so we expect spans instead
-            (false, None | Some(Some("error"))) => NonRoundtrip::Error,
-            (true, None) | (_, Some(Some("lossy"))) => NonRoundtrip::Lossy {
+        let non_roundtrip = match (mode, non_roundtrip_flag.as_ref()) {
+            (SerializationMode::Strict, Some(_)) => {
+                return Err(flag_conflict(call, stack, "strict", "non-roundtrip"));
+            }
+            (SerializationMode::Strict, None) => NonRoundtrip::Error,
+            (SerializationMode::Relaxed, None) => NonRoundtrip::Lossy {
                 engine_state: Box::new(engine_state.clone()),
             },
-            (false, Some(Some("null") | None)) => NonRoundtrip::Null,
-            (false, Some(_)) => {
-                return Err(ShellError::IncompatibleParametersSingle {
-                    msg: "expected `error`, `null` or `lossy`".into(),
-                    span: non_roundtrip.expect("non_roundtrip is some").span,
-                });
+            (SerializationMode::Relaxed, Some(nr)) if nr.item.as_deref() == Some("lossy") => {
+                NonRoundtrip::Lossy {
+                    engine_state: Box::new(engine_state.clone()),
+                }
             }
-            (true, Some(_)) => {
-                return Err(ShellError::IncompatibleParameters {
-                    left_message: "this is a shorthand to".into(),
-                    left_span: call
-                        .get_flag_span(stack, "serialize")
-                        .expect("serialize is some"),
-                    right_message: "this with `lossy`".into(),
-                    right_span: non_roundtrip.expect("non_roundtrip is some").span,
-                });
+            (SerializationMode::Relaxed, Some(_)) => {
+                let left = if relaxed_flag { "relaxed" } else { "serialize" };
+                return Err(flag_conflict(call, stack, left, "non-roundtrip"));
             }
+            (SerializationMode::Default, None) => NonRoundtrip::Error,
+            (SerializationMode::Default, Some(nr)) => match nr.item.as_deref() {
+                Some("error") => NonRoundtrip::Error,
+                Some("lossy") => NonRoundtrip::Lossy {
+                    engine_state: Box::new(engine_state.clone()),
+                },
+                Some("null") | None => NonRoundtrip::Null,
+                Some(_) => {
+                    return Err(ShellError::IncompatibleParametersSingle {
+                        msg: "expected `error`, `null` or `lossy`".into(),
+                        span: nr.span,
+                    });
+                }
+            },
         };
+        if matches!(&non_roundtrip, NonRoundtrip::Lossy { .. }) {
+            value = relax_custom_values(engine_state, value)?;
+        }
+        if mode.is_strict() {
+            strict_check("YAML", &value, call.head, yaml_strict_value)?;
+        }
 
         let defaults = SerializeOptions::default();
         let options = SerializeOptions::default()
@@ -151,6 +167,30 @@ impl Command for ToYamlLike {
 
         nu_heavy_utils::yaml::serialize(&value, call.head, options)
             .map(|s| PipelineData::value(Value::string(s, call.head), metadata))
+    }
+}
+
+fn yaml_strict_value(value: &Value) -> bool {
+    match value {
+        Value::Bool { .. }
+        | Value::Int { .. }
+        | Value::Float { .. }
+        | Value::String { .. }
+        | Value::Glob { .. }
+        | Value::Filesize { .. }
+        | Value::Duration { .. }
+        | Value::Range { .. }
+        | Value::Binary { .. }
+        | Value::CellPath { .. }
+        | Value::Record { .. }
+        | Value::List { .. }
+        | Value::Nothing { .. } => true,
+        Value::Date { val, .. } => {
+            (0..=9999).contains(&val.parts().year)
+                && val.time_zone_name().is_none()
+                && val.offset().seconds() % 60 == 0
+        }
+        Value::Closure { .. } | Value::Error { .. } | Value::Custom { .. } => false,
     }
 }
 

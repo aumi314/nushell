@@ -7,6 +7,7 @@ mod msgpack;
 mod msgpackz;
 mod nuon;
 mod ods;
+mod serialization_modes;
 mod ssv;
 mod toml;
 mod tsv;

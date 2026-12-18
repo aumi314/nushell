@@ -1,3 +1,7 @@
+use crate::formats::{
+    SerializationMode, relax_value, resolve_serialization_mode, serialization_mode_signature,
+    strict_check,
+};
 use nu_cmd_base::formats::to::delimited::merge_descriptors;
 use nu_engine::command_prelude::*;
 use nu_protocol::{Config, ast::PathMember};
@@ -58,7 +62,7 @@ impl Command for ToMd {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("to md")
+        serialization_mode_signature(Signature::build("to md"))
             .input_output_types(vec![(Type::Any, Type::String)])
             .switch(
                 "pretty",
@@ -185,6 +189,7 @@ impl Command for ToMd {
         let escape_both = call.has_flag(engine_state, stack, "escape-all")?;
         let center: Option<Vec<CellPath>> = call.get_flag(engine_state, stack, "center")?;
         let list_style_str: Option<Spanned<String>> = call.get_flag(engine_state, stack, "list")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, false)?;
 
         let list_style = match &list_style_str {
             Some(spanned) => {
@@ -199,7 +204,7 @@ impl Command for ToMd {
 
         let config = stack.get_config(engine_state);
 
-        to_md(
+        to_md_with_mode(
             input,
             ToMdOptions {
                 pretty,
@@ -211,15 +216,43 @@ impl Command for ToMd {
             },
             &config,
             head,
+            engine_state,
+            mode,
         )
     }
 }
 
+fn markdown_strict_value(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::String { .. } | Value::List { .. } | Value::Record { .. }
+    )
+}
+
+#[cfg(test)]
 fn to_md(
+    input: PipelineData,
+    options: ToMdOptions,
+    config: &Config,
+    head: Span,
+) -> Result<PipelineData, ShellError> {
+    to_md_with_mode(
+        input,
+        options,
+        config,
+        head,
+        &EngineState::new(),
+        SerializationMode::Default,
+    )
+}
+
+fn to_md_with_mode(
     mut input: PipelineData,
     options: ToMdOptions,
     config: &Config,
     head: Span,
+    engine_state: &EngineState,
+    mode: SerializationMode,
 ) -> Result<PipelineData, ShellError> {
     // text/markdown became a valid mimetype with rfc7763
     let metadata = Some(
@@ -230,7 +263,21 @@ fn to_md(
     );
 
     // Collect input to check if it's a simple list (no records/tables)
-    let values = input.into_iter().collect_values()?;
+    let mut values = input.into_iter().collect_values()?;
+    match mode {
+        SerializationMode::Strict => {
+            for value in &values {
+                strict_check("Markdown", value, head, markdown_strict_value)?;
+            }
+        }
+        SerializationMode::Default => {}
+        SerializationMode::Relaxed => {
+            values = values
+                .into_iter()
+                .map(|value| relax_value(engine_state, value))
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+    }
 
     // Check if input is a simple list (no records, lists, or tables)
     // Tables in nushell can be represented as List of Records or List of Lists

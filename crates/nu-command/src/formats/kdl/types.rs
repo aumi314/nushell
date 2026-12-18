@@ -295,7 +295,7 @@ pub(crate) fn nu_literal_to_kdl(
         Value::CellPath { val, .. } => Ok((KdlValue::String(val.to_string()), Some(TY_CELL_PATH))),
         Value::Closure { val, .. } => match non_roundtrip {
             NonRoundtrip::Error => Err(ShellError::UnsupportedInput {
-                msg: "closures cannot round-trip through KDL (use --serialize or --non-roundtrip lossy)".into(),
+                msg: "closures cannot round-trip through KDL (use --relaxed, --serialize or --non-roundtrip lossy)".into(),
                 input: "value originates from here".into(),
                 msg_span: call_span,
                 input_span: value.span(),
@@ -317,7 +317,7 @@ pub(crate) fn nu_literal_to_kdl(
         Value::Custom { val, .. } => match non_roundtrip {
             NonRoundtrip::Error => Err(ShellError::UnsupportedInput {
                 msg: format!(
-                    "custom value '{}' cannot round-trip through KDL (use --serialize or --non-roundtrip)",
+                    "custom value '{}' cannot round-trip through KDL (use --relaxed, --serialize or --non-roundtrip)",
                     val.type_name()
                 ),
                 input: "value originates from here".into(),

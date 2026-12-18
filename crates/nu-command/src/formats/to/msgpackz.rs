@@ -1,9 +1,12 @@
 use std::io::Write;
 
+use crate::formats::{
+    relax_value, resolve_serialization_mode, serialization_mode_signature, strict_check,
+};
 use nu_engine::command_prelude::*;
 use nu_protocol::shell_error::io::IoError;
 
-use super::msgpack::write_value;
+use super::msgpack::{msgpack_strict, write_value};
 
 const BUFFER_SIZE: usize = 65536;
 const DEFAULT_QUALITY: u32 = 3; // 1 can be very bad
@@ -18,7 +21,7 @@ impl Command for ToMsgpackz {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build(self.name())
+        serialization_mode_signature(Signature::build(self.name()))
             .input_output_type(Type::Any, Type::Binary)
             .named(
                 "quality",
@@ -34,7 +37,7 @@ impl Command for ToMsgpackz {
             )
             .switch(
                 "serialize",
-                "Serialize nushell types that cannot be deserialized.",
+                "Serialize nushell types that cannot be deserialized (alias for --relaxed).",
                 Some('s'),
             )
             .category(Category::Formats)
@@ -75,9 +78,16 @@ impl Command for ToMsgpackz {
             .map(to_u32)
             .transpose()?;
         let serialize_types = call.has_flag(engine_state, stack, "serialize")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, serialize_types)?;
 
         let value_span = input.span().unwrap_or(call.head);
-        let value = input.into_value(value_span)?;
+        let mut value = input.into_value(value_span)?;
+        if mode.is_strict() {
+            strict_check("MessagePack", &value, call.head, msgpack_strict)?;
+        }
+        if mode.is_relaxed() {
+            value = relax_value(engine_state, value)?;
+        }
         let mut out_buf = vec![];
         let mut out = brotli::CompressorWriter::new(
             &mut out_buf,
@@ -86,14 +96,7 @@ impl Command for ToMsgpackz {
             window_size.map(|w| w.item).unwrap_or(DEFAULT_WINDOW_SIZE),
         );
 
-        write_value(
-            &mut out,
-            &value,
-            0,
-            engine_state,
-            call.head,
-            serialize_types,
-        )?;
+        write_value(&mut out, &value, 0, engine_state, call.head, mode)?;
         out.flush()
             .map_err(|err| IoError::new(err, call.head, None))?;
         drop(out);

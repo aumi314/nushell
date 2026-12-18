@@ -1,4 +1,7 @@
-use crate::formats::{preserve_toml_document, read_toml_source_from_metadata};
+use crate::formats::{
+    SerializationMode, preserve_toml_document, read_toml_source_from_metadata, relax_value,
+    resolve_serialization_mode, serialization_mode_signature, strict_check,
+};
 use nu_engine::command_prelude::*;
 use nu_protocol::{PipelineMetadata, ast::PathMember};
 
@@ -11,11 +14,11 @@ impl Command for ToToml {
     }
 
     fn signature(&self) -> Signature {
-        Signature::build("to toml")
+        serialization_mode_signature(Signature::build("to toml"))
             .input_output_types(vec![(Type::record(), Type::String)])
             .switch(
                 "serialize",
-                "Serialize nushell types that cannot be deserialized.",
+                "Serialize nushell types that cannot be deserialized (alias for --relaxed).",
                 Some('s'),
             )
             .category(Category::Formats)
@@ -42,8 +45,26 @@ impl Command for ToToml {
     ) -> Result<PipelineData, ShellError> {
         let head = call.head;
         let serialize_types = call.has_flag(engine_state, stack, "serialize")?;
+        let mode = resolve_serialization_mode(engine_state, stack, call, serialize_types)?;
 
-        to_toml(engine_state, input, head, serialize_types)
+        to_toml(engine_state, input, head, mode)
+    }
+}
+
+fn toml_strict_value(value: &Value) -> bool {
+    match value {
+        Value::Bool { .. }
+        | Value::Int { .. }
+        | Value::Float { .. }
+        | Value::String { .. }
+        | Value::Record { .. }
+        | Value::List { .. } => true,
+        Value::Date { val, .. } => {
+            (1..=9999).contains(&val.parts().year)
+                && val.time_zone_name().is_none()
+                && val.offset().seconds() % 60 == 0
+        }
+        _ => false,
     }
 }
 
@@ -185,10 +206,17 @@ fn to_toml(
     engine_state: &EngineState,
     mut input: PipelineData,
     span: Span,
-    serialize_types: bool,
+    mode: SerializationMode,
 ) -> Result<PipelineData, ShellError> {
     let metadata = input.take_metadata();
-    let value = input.into_value(span)?;
+    let mut value = input.into_value(span)?;
+
+    match mode {
+        SerializationMode::Strict => strict_check("TOML", &value, span, toml_strict_value)?,
+        SerializationMode::Default => {}
+        SerializationMode::Relaxed => value = relax_value(engine_state, value)?,
+    }
+    let serialize_types = mode.is_relaxed();
 
     if !serialize_types
         && let Some(original_source) = read_toml_source_from_metadata(metadata.as_ref())
